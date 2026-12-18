@@ -1,0 +1,77 @@
+name: FanGuard
+options:
+  bundleIdPrefix: app
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+
+configs:
+  Debug: debug
+  Release: release
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    # Apple Silicon only. Fan control is chosen at compile time (#if arch(arm64)), so an x86_64
+    # build silently compiles the Intel SMC paths. A translated xcodebuild can pick an x86_64
+    # destination, so do not rely on the host architecture.
+    ARCHS: arm64
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    # Signing is off by default, and the repo ships no team or signing identity. macOS only
+    # registers the root helper from a signed app, so an unsigned build runs but cannot
+    # control the fans. See README.md.
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGN_IDENTITY: ""
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  FanGuard:
+    type: application
+    platform: macOS
+    sources:
+      - App
+      - Shared
+      - path: Helper/app.fanguard.helper.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchDaemons
+    dependencies:
+      - target: FanGuardHelper
+        embed: true
+        codeSign: false
+        copy:
+          destination: wrapper
+          subpath: Contents/Library/LaunchServices
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.fanguard
+        PRODUCT_NAME: FanGuard
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: App/Info.plist
+      properties:
+        LSUIElement: true
+        CFBundleDisplayName: FanGuard
+        LSApplicationCategoryType: public.app-category.utilities
+        NSHumanReadableCopyright: "MIT. SMC code adapted from Stats © Serhiy Mytrovtsiy."
+        CFBundleURLTypes:
+          - CFBundleURLName: app.fanguard
+            CFBundleURLSchemes: [fanguard]
+
+  FanGuardHelper:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Helper
+        excludes:
+          - "*.plist"
+      - Shared
+    settings:
+      base:
+        PRODUCT_NAME: app.fanguard.helper
+        PRODUCT_BUNDLE_IDENTIFIER: app.fanguard.helper
+        INFOPLIST_FILE: Helper/Info.plist
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        SKIP_INSTALL: YES

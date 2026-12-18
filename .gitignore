@@ -1,0 +1,14 @@
+build/
+DerivedData/
+*.xcodeproj/
+xcuserdata/
+.DS_Store
+
+# signing material: never commit
+Release/signing/
+*.p12
+*.key
+*.csr
+*.pem
+*.cer
+*.mobileprovision
