@@ -43,6 +43,28 @@ enum CodeSigning {
         return dict[kSecCodeInfoTeamIdentifier as String] as? String
     }
 
+    /// False for an unsigned or ad-hoc build. Such a build cannot use SMAppService; its helper
+    /// is installed by hand with `install-helper.sh`.
+    static let hasTeam = ownTeamID() != nil
+
+    /// Hex code-directory hash of the executable at `path`, or nil if it has none.
+    static func cdhash(ofPath path: String) -> String? {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess,
+              let code else { return nil }
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(code, [], &info) == errSecSuccess,
+              let dict = info as? [String: Any],
+              let hash = dict[kSecCodeInfoUnique as String] as? Data else { return nil }
+        return hash.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Requirement that the peer is exactly the binary with this code-directory hash.
+    static func requirement(forCDHash hex: String) -> String? {
+        guard hex.count == 40, hex.allSatisfy(\.isHexDigit) else { return nil }
+        return "cdhash H\"\(hex.lowercased())\""
+    }
+
     /// Requirement that the peer is `identifier`, signed by the same team as us.
     static func requirement(forIdentifier identifier: String) -> String? {
         guard let team = ownTeamID() else { return nil }

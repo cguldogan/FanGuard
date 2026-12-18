@@ -22,7 +22,7 @@ Writing fan settings needs root, so FanGuard is split in two:
 
 The helper is deliberately limited:
 
-- It only accepts connections from the FanGuard app signed by the same team as itself. A helper with no team (unsigned or ad-hoc signed) refuses every connection.
+- It only accepts connections from the FanGuard app. A signed helper requires the app to be signed by the same team. An unsigned helper, installed by hand, requires the exact app binary it was installed for (see [Signing](#signing)); without that it refuses every connection.
 - Fans are forced only while the app keeps renewing a lease. If the app quits, crashes, or stops answering, the lease expires and the helper restores automatic fan control.
 - It also restores automatic control on disconnect, on SIGTERM and when it starts.
 - It has no network code.
@@ -44,9 +44,19 @@ Run this from a native arm64 shell. The fan-control code is chosen at compile ti
 
 ### Signing
 
-This repository ships with code signing turned off and no team or signing identity. An unsigned build runs and shows readings, but macOS will not register the root helper from an unsigned app, so it cannot control the fans.
+This repository ships with code signing turned off and no team or signing identity. An unsigned build runs and shows readings, but macOS will not register the root helper from an unsigned app, so the app cannot install the helper itself. There are two ways to get fan control.
 
-To get a working helper you have to sign the build yourself, with your own identity and team, by changing the signing settings in `project.yml` locally. Ad-hoc signing is not enough: the app and helper check each other's team. No signed builds are provided.
+**Unsigned, helper installed by hand.** After `./build.sh`, run:
+
+```sh
+sudo ./install-helper.sh
+```
+
+This copies the helper to `/Library/PrivilegedHelperTools`, owned by root, and loads it as a plain launchd daemon. Nothing is signed. The script records the code hash of the installed app binary, and the helper accepts connections from that binary only, so run the script again after every rebuild. `sudo ./uninstall-helper.sh` stops the helper, which restores automatic fan control, and removes it.
+
+**Signed.** Sign the build yourself, with your own identity and team, by changing the signing settings in `project.yml` locally. The app then installs the helper from its menu. Ad-hoc signing does not count: the app and helper check each other's team.
+
+No signed builds are provided.
 
 ## Warning
 

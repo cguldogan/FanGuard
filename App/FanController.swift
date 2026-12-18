@@ -116,7 +116,7 @@ final class FanController {
         refreshHelperStatus()
         // A never-registered daemon reports .notFound (status 3), not .notRegistered.
         // Only auto-install once, so an explicit Uninstall sticks across relaunches.
-        if !d.bool(forKey: "didAutoInstallHelper"),
+        if CodeSigning.hasTeam, !d.bool(forKey: "didAutoInstallHelper"),
            helperStatus == .notRegistered || helperStatus == .notFound {
             d.set(true, forKey: "didAutoInstallHelper")
             // First launch: register right away so the user gets the Login Items prompt
@@ -277,8 +277,8 @@ final class FanController {
 
     /// While the status query says the helper isn't enabled, check whether it answers anyway.
     /// Rate-limited, since each call keeps an otherwise idle helper alive.
-    private func probeHelperIfNeeded() {
-        guard !helperBusy, Date().timeIntervalSince(lastHelperProbe) >= 30 else { return }
+    func probeHelperIfNeeded(force: Bool = false) {
+        guard !helperBusy, force || Date().timeIntervalSince(lastHelperProbe) >= 30 else { return }
         lastHelperProbe = Date()
         helper.version { [weak self] running in
             self?.noteHelperReachable(running != nil)
@@ -292,6 +292,11 @@ final class FanController {
     }
 
     func installHelper() {
+        // An unsigned build cannot register with SMAppService; its helper is installed by hand.
+        guard CodeSigning.hasTeam else {
+            probeHelperIfNeeded(force: true)
+            return
+        }
         fgLog("FanGuard: install requested (status=\(helperStatus.name))")
         do {
             try helper.register()
@@ -308,7 +313,7 @@ final class FanController {
     /// Restore fans, then unregister the daemon. Control is paused (`helperBusy`) for the
     /// whole sequence so the tick loop can't re-engage the fans mid-uninstall.
     func uninstallHelper(then: (() -> Void)? = nil) {
-        guard !helperBusy else { return }
+        guard CodeSigning.hasTeam, !helperBusy else { return }
         helperBusy = true
         fgLog("FanGuard: uninstall requested (fanState=\(fanState), status=\(helperStatus.name))")
         helper.restoreAutomatic { [weak self] ok, msg in

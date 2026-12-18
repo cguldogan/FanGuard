@@ -18,8 +18,8 @@ settings:
     ARCHS: arm64
     MACOSX_DEPLOYMENT_TARGET: "14.0"
     # Signing is off by default, and the repo ships no team or signing identity. macOS only
-    # registers the root helper from a signed app, so an unsigned build runs but cannot
-    # control the fans. See README.md.
+    # registers the root helper from a signed app, so an unsigned build needs the helper
+    # installed by hand with install-helper.sh. See README.md.
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGN_IDENTITY: ""
     MARKETING_VERSION: "1.0.0"

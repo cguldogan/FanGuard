@@ -37,7 +37,10 @@ struct MenuView: View {
         }
         .padding(14)
         .frame(width: 330)
-        .onAppear { controller.refreshHelperStatus() }
+        .onAppear {
+            controller.refreshHelperStatus()
+            if !CodeSigning.hasTeam { controller.probeHelperIfNeeded(force: true) }
+        }
     }
 
     // MARK: Sections
@@ -126,22 +129,40 @@ struct MenuView: View {
 
     @ViewBuilder
     private var helperSection: some View {
-        HStack {
-            if controller.helperActive {
-                Label("Helper active", systemImage: "checkmark.shield").foregroundStyle(.green)
-                Spacer()
-                Button("Uninstall") { controller.uninstallHelper() }.disabled(controller.helperBusy)
-            } else if controller.helperStatus == .requiresApproval {
-                Label("Approve helper in Login Items", systemImage: "exclamationmark.shield").foregroundStyle(.orange)
-                Spacer()
-                Button("Open") { controller.openLoginItems() }
-            } else {
-                Label("Helper not installed", systemImage: "xmark.shield").foregroundStyle(.secondary)
-                Spacer()
-                Button("Install") { controller.installHelper() }.disabled(controller.helperBusy)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                if controller.helperActive {
+                    Label("Helper active", systemImage: "checkmark.shield").foregroundStyle(.green)
+                    Spacer()
+                    if CodeSigning.hasTeam {
+                        Button("Uninstall") { controller.uninstallHelper() }.disabled(controller.helperBusy)
+                    }
+                } else if controller.helperStatus == .requiresApproval {
+                    Label("Approve helper in Login Items", systemImage: "exclamationmark.shield").foregroundStyle(.orange)
+                    Spacer()
+                    Button("Open") { controller.openLoginItems() }
+                } else {
+                    Label("Helper not installed", systemImage: "xmark.shield").foregroundStyle(.secondary)
+                    Spacer()
+                    if CodeSigning.hasTeam {
+                        Button("Install") { controller.installHelper() }.disabled(controller.helperBusy)
+                    } else {
+                        Button("Check again") { controller.probeHelperIfNeeded(force: true) }
+                    }
+                }
+            }
+            .font(.callout)
+            if !CodeSigning.hasTeam {
+                // Unsigned build: macOS will not register the helper, so it is installed by hand.
+                Text(controller.helperActive
+                     ? "To remove the helper, open Terminal in the FanGuard folder and run:\nsudo ./uninstall-helper.sh"
+                     : "This unsigned build cannot install the helper itself. Open Terminal in the FanGuard folder and run:\nsudo ./install-helper.sh\nThen press Check again.")
+                    .textSelection(.enabled)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .font(.callout)
     }
 
     private var footer: some View {

@@ -2,7 +2,8 @@
 //  main.swift
 //  FanGuard Helper
 //
-//  Privileged launchd daemon (registered via SMAppService). Owns all SMC writes.
+//  Privileged launchd daemon. Owns all SMC writes. A signed build registers it via
+//  SMAppService; an unsigned build installs it by hand with install-helper.sh.
 //
 //  Safety rules:
 //   * Fans are only forced while a client keeps renewing a lease (heartbeat).
@@ -14,7 +15,14 @@ import Foundation
 final class FanService: NSObject, NSXPCListenerDelegate, FanHelperProtocol {
     private let queue = DispatchQueue(label: "app.fanguard.helper.smc")
     private let smc = SMC()
-    private let clientRequirement = CodeSigning.requirement(forIdentifier: FanGuardIDs.app)
+    /// Signed build: the app signed by our own team. Unsigned build: the one app binary whose
+    /// code-directory hash install-helper.sh wrote into our launchd plist.
+    private let clientRequirement: String? = {
+        if let requirement = CodeSigning.requirement(forIdentifier: FanGuardIDs.app) { return requirement }
+        let args = CommandLine.arguments
+        guard let i = args.firstIndex(of: "--client-cdhash"), i + 1 < args.count else { return nil }
+        return CodeSigning.requirement(forCDHash: args[i + 1])
+    }()
 
     // State below is only touched on `queue`.
     private var engaged = false
@@ -65,7 +73,7 @@ final class FanService: NSObject, NSXPCListenerDelegate, FanHelperProtocol {
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         guard let requirement = clientRequirement else {
-            fgLog("FanGuard helper: cannot determine own team ID; refusing connections")
+            fgLog("FanGuard helper: no team ID and no pinned client hash; refusing connections")
             return false
         }
         // Messages from a peer that doesn't satisfy this are rejected and the connection invalidated.
@@ -170,6 +178,17 @@ final class FanService: NSObject, NSXPCListenerDelegate, FanHelperProtocol {
         fgLog("FanGuard helper: fans restored to automatic (\(reason)) ok=\(ok)")
         return ok
     }
+}
+
+// `--cdhash-of <path>`: print the code-directory hash of a binary and exit (used by install-helper.sh).
+if let i = CommandLine.arguments.firstIndex(of: "--cdhash-of") {
+    guard i + 1 < CommandLine.arguments.count,
+          let hash = CodeSigning.cdhash(ofPath: CommandLine.arguments[i + 1]) else {
+        FileHandle.standardError.write(Data("no code-directory hash found\n".utf8))
+        exit(1)
+    }
+    print(hash)
+    exit(0)
 }
 
 let service = FanService()
