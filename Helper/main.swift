@@ -30,19 +30,22 @@ final class FanService: NSObject, NSXPCListenerDelegate, FanHelperProtocol {
     private var leaseDeadline = Date.distantPast
     private var connections = Set<ObjectIdentifier>()
     private var lastActivity = Date()
+    private var fanMaxRPMs: [Double] = []
     private var timer: DispatchSourceTimer?
     private var sigterm: DispatchSourceSignal?
 
     func start() {
         queue.sync {
+            let count = smc.fanCount
+            fanMaxRPMs = (0..<count).map { smc.fanMax($0) }
             // If we died while engaged last time, don't leave fans pinned.
-            if (0..<smc.fanCount).contains(where: { smc.fanIsForced($0) }) {
+            if (0..<count).contains(where: { smc.fanIsForced($0) }) {
                 _ = restoreLocked(reason: "stale forced mode at helper start")
             }
         }
 
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + 2, repeating: 2)
+        t.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(200))
         t.setEventHandler { [weak self] in self?.tick() }
         t.resume()
         timer = t
@@ -103,21 +106,24 @@ final class FanService: NSObject, NSXPCListenerDelegate, FanHelperProtocol {
     // MARK: FanHelperProtocol
 
     func version(reply: @escaping (String) -> Void) {
-        reply(FanGuardIDs.helperVersion)
+        queue.async {
+            self.lastActivity = Date()
+            reply(FanGuardIDs.helperVersion)
+        }
     }
 
     func engageMax(leaseSeconds: Int, reply: @escaping (Bool, String) -> Void) {
         queue.async {
             self.lastActivity = Date()
             self.leaseSeconds = TimeInterval(min(max(leaseSeconds, 5), 120))
-            let count = self.smc.fanCount
+            let count = self.fanMaxRPMs.count
             guard count > 0 else {
                 reply(false, "no fans found")
                 return
             }
             var failures: [String] = []
             for id in 0..<count {
-                let maxRPM = self.smc.fanMax(id)
+                let maxRPM = self.fanMaxRPMs[id]
                 if !self.smc.setFanForced(id) {
                     failures.append("fan \(id): could not enter forced mode")
                 } else if !self.smc.setFanTarget(id, rpm: maxRPM) {
@@ -145,8 +151,7 @@ final class FanService: NSObject, NSXPCListenerDelegate, FanHelperProtocol {
             }
             self.leaseDeadline = Date().addingTimeInterval(self.leaseSeconds)
             // Re-assert in case the system took a fan back.
-            for id in 0..<self.smc.fanCount {
-                let maxRPM = self.smc.fanMax(id)
+            for (id, maxRPM) in self.fanMaxRPMs.enumerated() {
                 if !self.smc.fanIsForced(id) {
                     _ = self.smc.setFanForced(id)
                     _ = self.smc.setFanTarget(id, rpm: maxRPM)
@@ -170,7 +175,7 @@ final class FanService: NSObject, NSXPCListenerDelegate, FanHelperProtocol {
 
     private func restoreLocked(reason: String) -> Bool {
         var ok = true
-        for id in 0..<smc.fanCount where !smc.setFanAutomatic(id) {
+        for id in self.fanMaxRPMs.indices where !smc.setFanAutomatic(id) {
             ok = false
         }
         if !smc.resetFanControl() { ok = false }

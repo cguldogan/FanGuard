@@ -2,8 +2,8 @@
 //  FanController.swift
 //  FanGuard
 //
-//  Samples metrics every tick, asks FanPolicy whether fans should be at max, and acts on
-//  the answer through the helper. While engaged, heartbeat the helper.
+//  Samples metrics every tick on a background queue, asks FanPolicy whether fans should be
+//  at max, and acts on the answer through the helper. While engaged, heartbeat the helper.
 //
 
 import AppKit
@@ -24,7 +24,7 @@ enum FanState: Equatable {
     case releasing
 }
 
-/// The readings part of the menu, reduced to what is displayed so that a sample which
+/// The live readings part of the menu, reduced to what is displayed so that a sample which
 /// would look the same compares equal and does not redraw anything.
 struct MenuReadings: Equatable {
     struct Fan: Equatable, Identifiable {
@@ -38,21 +38,46 @@ struct MenuReadings: Equatable {
     var cpuTemp: Int?
     var gpuTemp: Int?
     var fans: [Fan] = []
-    var triggers: [String] = []
-    var countdown: String?
 }
 
 extension MenuReadings {
-    init(metrics m: Metrics, triggers: [String], countdown: String?) {
+    init(metrics m: Metrics) {
         self.init(
             cpuUsage: m.cpuUsage.map { Int($0) },
             gpuUsage: m.gpuUsage.map { Int($0) },
             cpuTemp: m.cpuTemp.map { Int($0.rounded()) },
             gpuTemp: m.gpuTemp.map { Int($0.rounded()) },
-            fans: m.fans.map { Fan(id: $0.id, rpm: Int($0.rpm), maxRPM: Int($0.maxRPM)) },
-            triggers: triggers,
-            countdown: countdown
+            fans: m.fans.map { Fan(id: $0.id, rpm: Int($0.rpm), maxRPM: Int($0.maxRPM)) }
         )
+    }
+}
+
+/// Trigger and countdown line in the menu header, kept separate from MenuReadings so
+/// CPU/fan jitter does not invalidate the status line.
+struct MenuStatus: Equatable {
+    var triggers: [String] = []
+    var countdown: String?
+}
+
+/// Confines `MetricsSampler` (and its IOKit / SMC handles) to a dedicated utility queue
+/// so sensor polling never blocks the main thread or touches `@MainActor` state.
+private final class BackgroundSampler {
+    private let queue = DispatchQueue(label: "app.fanguard.sampler", qos: .utility)
+    private var sampler: MetricsSampler?
+
+    func sample(includeFans: Bool, completion: @escaping @MainActor (Metrics) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let sampler = self.sampler ?? {
+                let s = MetricsSampler()
+                self.sampler = s
+                return s
+            }()
+            let metrics = sampler.sample(includeFans: includeFans)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(metrics) }
+            }
+        }
     }
 }
 
@@ -62,45 +87,42 @@ final class FanController {
     // MARK: Settings (persisted)
 
     var mode: ControlMode { didSet { save(mode.rawValue, "mode"); evaluate() } }
-    var cpuEnabled: Bool { didSet { save(cpuEnabled, "cpuEnabled") } }
-    var cpuThreshold: Double { didSet { save(cpuThreshold, "cpuThreshold") } }
-    var gpuEnabled: Bool { didSet { save(gpuEnabled, "gpuEnabled") } }
-    var gpuThreshold: Double { didSet { save(gpuThreshold, "gpuThreshold") } }
-    var tempEnabled: Bool { didSet { save(tempEnabled, "tempEnabled") } }
-    var tempThreshold: Double { didSet { save(tempThreshold, "tempThreshold") } }
-    var usageGateEnabled: Bool { didSet { save(usageGateEnabled, "usageGateEnabled") } }
-    var usageMinTemp: Double { didSet { save(usageMinTemp, "usageMinTemp") } }
-    var engageDelay: Double { didSet { save(engageDelay, "engageDelay") } }
-    var releaseDelay: Double { didSet { save(releaseDelay, "releaseDelay") } }
+    var cpuEnabled: Bool { didSet { cachedPolicySettings.cpuEnabled = cpuEnabled; save(cpuEnabled, "cpuEnabled") } }
+    var cpuThreshold: Double { didSet { cachedPolicySettings.cpuThreshold = cpuThreshold; save(cpuThreshold, "cpuThreshold") } }
+    var gpuEnabled: Bool { didSet { cachedPolicySettings.gpuEnabled = gpuEnabled; save(gpuEnabled, "gpuEnabled") } }
+    var gpuThreshold: Double { didSet { cachedPolicySettings.gpuThreshold = gpuThreshold; save(gpuThreshold, "gpuThreshold") } }
+    var tempEnabled: Bool { didSet { cachedPolicySettings.tempEnabled = tempEnabled; save(tempEnabled, "tempEnabled") } }
+    var tempThreshold: Double { didSet { cachedPolicySettings.tempThreshold = tempThreshold; save(tempThreshold, "tempThreshold") } }
+    var usageGateEnabled: Bool { didSet { cachedPolicySettings.usageGateEnabled = usageGateEnabled; save(usageGateEnabled, "usageGateEnabled") } }
+    var usageMinTemp: Double { didSet { cachedPolicySettings.usageMinTemp = usageMinTemp; save(usageMinTemp, "usageMinTemp") } }
+    var engageDelay: Double { didSet { cachedPolicySettings.engageDelay = engageDelay; save(engageDelay, "engageDelay") } }
+    var releaseDelay: Double { didSet { cachedPolicySettings.releaseDelay = releaseDelay; save(releaseDelay, "releaseDelay") } }
 
-    var usageMargin: Double { policySettings.usageMargin }
-    var tempMargin: Double { policySettings.tempMargin }
-
-    private var policySettings: FanPolicy.Settings {
-        FanPolicy.Settings(
-            cpuEnabled: cpuEnabled, cpuThreshold: cpuThreshold,
-            gpuEnabled: gpuEnabled, gpuThreshold: gpuThreshold,
-            tempEnabled: tempEnabled, tempThreshold: tempThreshold,
-            usageGateEnabled: usageGateEnabled, usageMinTemp: usageMinTemp,
-            engageDelay: engageDelay, releaseDelay: releaseDelay
-        )
-    }
+    var usageMargin: Double { cachedPolicySettings.usageMargin }
+    var tempMargin: Double { cachedPolicySettings.tempMargin }
 
     // MARK: Live state
 
-    // Views must not observe anything that changes on every tick: SwiftUI keeps a
-    // MenuBarExtra window's content alive after it closes, and leaks an observation
-    // registration each time that content is invalidated. So the raw samples are not
-    // observable, and the copies the menu shows are only updated while it is open.
+    // Raw samples stay outside @Observable; the menu is torn down when closed and only
+    // observes the quantized copies below while it is open.
     @ObservationIgnored private var metrics = Metrics()
     @ObservationIgnored private var decision = FanPolicy.Decision(wantMax: false, triggers: [], countdown: nil)
     @ObservationIgnored private var menuOpen = false
 
-    /// Hottest sensor in whole degrees, for the menu bar label.
-    private(set) var labelTemp: Int?
+    /// Hottest sensor in whole degrees, pushed directly to NSStatusItem via `onStatusBarChange`.
+    @ObservationIgnored private(set) var labelTemp: Int?
+    @ObservationIgnored var onStatusBarChange: ((_ temp: Int?, _ maxed: Bool) -> Void)?
+
     /// What the open menu shows. Stale while it is closed.
     private(set) var menuReadings = MenuReadings()
-    private(set) var fanState: FanState = .automatic
+    private(set) var menuStatus = MenuStatus()
+    private(set) var fanState: FanState = .automatic {
+        didSet {
+            if (fanState == .max || fanState == .releasing) != (oldValue == .max || oldValue == .releasing) {
+                onStatusBarChange?(labelTemp, fansMaxed)
+            }
+        }
+    }
     private(set) var lastError: String?
     private(set) var helperStatus: SMAppService.Status = .notRegistered
     /// Whether the helper answered our most recent XPC call. The SMAppService status query
@@ -129,21 +151,30 @@ final class FanController {
         if enabled != launchAtLogin { launchAtLogin = enabled }
     }
 
-    // MARK: Internals
+    // MARK: Internals (all @ObservationIgnored so ticks never touch ObservationRegistrar)
 
-    private let sampler = MetricsSampler()
+    @ObservationIgnored private let backgroundSampler = BackgroundSampler()
+    @ObservationIgnored private var samplingInFlight = false
+    @ObservationIgnored private var needsFanSample = false
     let helper = HelperClient()
-    private let interval: TimeInterval = 2
-    private let leaseSeconds = 20
-    private var timer: Timer?
-    private var policy = FanPolicy()
-    private var suspended = false   // system asleep
+    @ObservationIgnored private let interval: TimeInterval = 2
+    @ObservationIgnored private let leaseSeconds = 20
+    /// Rate limits for menu bar label redraws (reduces macOS status-item replicant snapshot
+    /// + shadow-blur work without affecting FanPolicy, which uses every 2 s raw sample).
+    @ObservationIgnored private let labelUpdateInterval: TimeInterval = 6
+    @ObservationIgnored private let minorLabelUpdateInterval: TimeInterval = 10
+    @ObservationIgnored private var lastLabelUpdate = Date.distantPast
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var policy = FanPolicy()
+    @ObservationIgnored private var cachedPolicySettings = FanPolicy.Settings()
+    @ObservationIgnored private var suspended = false   // system asleep
     private(set) var helperBusy = false   // install/uninstall in progress: no fan control
-    private var lastHelperProbe = Date.distantPast
+    @ObservationIgnored private var lastHelperProbe = Date.distantPast
     @ObservationIgnored private var lastStatusRefresh = Date.distantPast
+    @ObservationIgnored private var workspaceObservers: [NSObjectProtocol] = []
     #if DEBUG
     /// Test hook: pretend the SMAppService status query fails, as seen in the field.
-    var debugFailStatusQuery = false
+    @ObservationIgnored var debugFailStatusQuery = false
     #endif
 
     init() {
@@ -161,63 +192,135 @@ final class FanController {
         engageDelay = d.object(forKey: "engageDelay") as? Double ?? 10
         releaseDelay = d.object(forKey: "releaseDelay") as? Double ?? 60
 
-        refreshHelperStatus()
-        // A never-registered daemon reports .notFound (status 3), not .notRegistered.
-        // Only auto-install once, so an explicit Uninstall sticks across relaunches.
-        if CodeSigning.hasTeam, !d.bool(forKey: "didAutoInstallHelper"),
-           helperStatus == .notRegistered || helperStatus == .notFound {
-            d.set(true, forKey: "didAutoInstallHelper")
-            // First launch: register right away so the user gets the Login Items prompt
-            // even if the menu bar icon is hidden behind the notch.
-            installHelper()
+        cachedPolicySettings = FanPolicy.Settings(
+            cpuEnabled: cpuEnabled, cpuThreshold: cpuThreshold,
+            gpuEnabled: gpuEnabled, gpuThreshold: gpuThreshold,
+            tempEnabled: tempEnabled, tempThreshold: tempThreshold,
+            usageGateEnabled: usageGateEnabled, usageMinTemp: usageMinTemp,
+            engageDelay: engageDelay, releaseDelay: releaseDelay
+        )
+
+        if CodeSigning.hasTeam {
+            refreshHelperStatus()
+            // A never-registered daemon reports .notFound (status 3), not .notRegistered.
+            // Only auto-install once, so an explicit Uninstall sticks across relaunches.
+            if !d.bool(forKey: "didAutoInstallHelper"),
+               helperStatus == .notRegistered || helperStatus == .notFound {
+                d.set(true, forKey: "didAutoInstallHelper")
+                // First launch: register right away so the user gets the Login Items prompt
+                // even if the menu bar icon is hidden behind the notch.
+                installHelper()
+            }
+            checkHelperVersion()
+        } else {
+            helperStatus = .notFound
+            probeHelperIfNeeded(force: true)
         }
-        checkHelperVersion()
 
         let nc = NSWorkspace.shared.notificationCenter
-        nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.willSleep() }
-        }
-        nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.didWake() }
-        }
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.willSleep() }
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.didWake() }
+            }
+        )
 
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+        t.tolerance = 0.2
+        timer = t
         tick()
+    }
+
+    deinit {
+        timer?.invalidate()
+        let nc = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers { nc.removeObserver(observer) }
     }
 
     // MARK: Menu
 
     func menuDidOpen() {
         menuOpen = true
-        refreshHelperStatus()
+        if CodeSigning.hasTeam { refreshHelperStatus() }
         refreshLaunchAtLogin()
         if !CodeSigning.hasTeam { probeHelperIfNeeded(force: true) }
-        publish()
+        publish(now: Date())
+        // Fan RPM is skipped while the menu is closed; fetch it right away on open.
+        if metrics.fans.isEmpty {
+            needsFanSample = true
+            requestSample(includeFans: true)
+        }
     }
 
-    func menuDidClose() { menuOpen = false }
+    func menuDidClose() {
+        menuOpen = false
+        needsFanSample = false
+    }
 
-    /// Copy the latest sample into the observable state, touching it only when it changed.
-    private func publish() {
-        let temp = metrics.maxTemp.map { Int($0) }
-        if temp != labelTemp { labelTemp = temp }
+    /// Copy the latest sample into status bar and open-menu state, touching it only when changed.
+    private func publish(now: Date) {
+        let rounded = metrics.maxTemp.map { Int($0.rounded()) }
+        if shouldUpdateLabel(to: rounded, now: now) {
+            labelTemp = rounded
+            lastLabelUpdate = now
+            onStatusBarChange?(labelTemp, fansMaxed)
+        }
         guard menuOpen else { return }
-        let readings = MenuReadings(metrics: metrics, triggers: decision.triggers,
-                                    countdown: mode == .thresholds ? decision.countdown : nil)
+        let readings = MenuReadings(metrics: metrics)
         if readings != menuReadings { menuReadings = readings }
+        let status = MenuStatus(triggers: decision.triggers,
+                                countdown: mode == .thresholds ? decision.countdown : nil)
+        if status != menuStatus { menuStatus = status }
+    }
+
+    /// Dampen sensor flicker so the menu bar item is not redrawn on every tick.
+    /// Big jumps (>= 5 °C) show immediately; smaller changes wait a few seconds.
+    private func shouldUpdateLabel(to next: Int?, now: Date) -> Bool {
+        guard next != labelTemp else { return false }
+        guard let current = labelTemp, let next else { return true }
+        let delta = abs(next - current)
+        if delta >= 5 { return true }
+        let elapsed = now.timeIntervalSince(lastLabelUpdate)
+        if delta >= 2 { return elapsed >= labelUpdateInterval }
+        return elapsed >= minorLabelUpdateInterval
     }
 
     // MARK: Tick
 
     private func tick() {
-        metrics = sampler.sample()
+        requestSample(includeFans: menuOpen)
+    }
+
+    private func requestSample(includeFans: Bool) {
+        guard !samplingInFlight else { return }
+        samplingInFlight = true
+        backgroundSampler.sample(includeFans: includeFans) { [weak self] sample in
+            self?.didSample(sample, includedFans: includeFans)
+        }
+    }
+
+    private func didSample(_ sample: Metrics, includedFans: Bool) {
+        samplingInFlight = false
+        metrics = sample
+        if includedFans {
+            needsFanSample = false
+        } else if needsFanSample && menuOpen {
+            needsFanSample = false
+            requestSample(includeFans: true)
+        }
         if helperStatus != .enabled {
-            // The status query is a round trip to another process, and an unsigned build
-            // never reports .enabled, so don't repeat it every tick while nobody is looking.
-            if menuOpen || Date().timeIntervalSince(lastStatusRefresh) >= 30 { refreshHelperStatus() }
-            probeHelperIfNeeded()
+            if CodeSigning.hasTeam, menuOpen || Date().timeIntervalSince(lastStatusRefresh) >= 30 {
+                refreshHelperStatus()
+            }
+            if !helperResponding {
+                probeHelperIfNeeded()
+            }
         }
         evaluate()
         if fanState == .max && !helperBusy {
@@ -238,8 +341,8 @@ final class FanController {
     private func evaluate() {
         let now = Date()
         decision = policy.evaluate(cpu: metrics.cpuUsage, gpu: metrics.gpuUsage, temp: metrics.maxTemp,
-                                   settings: policySettings, fansMaxed: fansMaxed, now: now)
-        defer { publish() }
+                                   settings: cachedPolicySettings, fansMaxed: fansMaxed, now: now)
+        defer { publish(now: now) }
 
         let wantMax: Bool
         switch mode {
@@ -304,8 +407,13 @@ final class FanController {
             guard let self else { return }
             self.noteHelperReachable(msg != HelperClient.unreachable)
             self.fanState = ok ? .automatic : .max
-            if !ok { fgLog("FanGuard: restore failed: \(msg)") }
-            self.lastError = ok ? nil : "Restore failed: \(msg)"
+            if ok {
+                self.lastError = nil
+                self.helper.disconnect()
+            } else {
+                fgLog("FanGuard: restore failed: \(msg)")
+                self.lastError = "Restore failed: \(msg)"
+            }
             self.policy.resetCalm()
         }
     }
@@ -315,6 +423,7 @@ final class FanController {
         if fansMaxed || fanState == .engaging {
             fanState = .automatic
             _ = helper.restoreAutomaticSync(timeout: 2)
+            helper.disconnect()
         }
     }
 
@@ -326,9 +435,14 @@ final class FanController {
     /// Called from applicationWillTerminate.
     func shutdown() {
         timer?.invalidate()
+        timer = nil
+        let nc = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers { nc.removeObserver(observer) }
+        workspaceObservers.removeAll()
         if fanState != .automatic {
             helper.restoreAutomaticSync()
         }
+        helper.disconnect()
     }
 
     // MARK: Helper management
@@ -346,12 +460,14 @@ final class FanController {
     }
 
     /// While the status query says the helper isn't enabled, check whether it answers anyway.
-    /// Rate-limited, since each call keeps an otherwise idle helper alive.
+    /// Rate-limited, since each call wakes an otherwise idle helper.
     func probeHelperIfNeeded(force: Bool = false) {
         guard !helperBusy, force || Date().timeIntervalSince(lastHelperProbe) >= 30 else { return }
         lastHelperProbe = Date()
         helper.version { [weak self] running in
-            self?.noteHelperReachable(running != nil)
+            guard let self else { return }
+            self.noteHelperReachable(running != nil)
+            if self.fanState == .automatic { self.helper.disconnect() }
         }
     }
 
@@ -414,9 +530,13 @@ final class FanController {
     private func checkHelperVersion() {
         guard helperStatus == .enabled else { return }
         helper.version { [weak self] running in
-            guard let self, let running, running != FanGuardIDs.helperVersion else { return }
-            fgLog("FanGuard: helper \(running) != bundled \(FanGuardIDs.helperVersion), re-registering")
-            self.uninstallHelper { [weak self] in self?.installHelper() }
+            guard let self else { return }
+            if let running, running != FanGuardIDs.helperVersion {
+                fgLog("FanGuard: helper \(running) != bundled \(FanGuardIDs.helperVersion), re-registering")
+                self.uninstallHelper { [weak self] in self?.installHelper() }
+            } else if self.fanState == .automatic {
+                self.helper.disconnect()
+            }
         }
     }
 

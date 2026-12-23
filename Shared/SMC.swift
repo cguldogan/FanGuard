@@ -68,10 +68,30 @@ struct SMCValue {
     let key: String
     var dataSize: UInt32 = 0
     var dataType: String = ""
-    var bytes = [UInt8](repeating: 0, count: 32)
+    var bytes: [UInt8]
+
+    init(key: String, dataSize: UInt32 = 0, dataType: String = "", bytes: [UInt8] = [UInt8](repeating: 0, count: 32)) {
+        self.key = key
+        self.dataSize = dataSize
+        self.dataType = dataType
+        self.bytes = bytes
+    }
 }
 
-private extension FourCharCode {
+/// Cached metadata for an SMC key (fixed for the lifetime of the OS).
+struct SMCKeyInfo {
+    let dataSize: IOByteCount32
+    let dataType: FourCharCode
+}
+
+extension FourCharCode {
+    static let smcFloat = FourCharCode(smcKey: "flt ")
+    static let smcUI8   = FourCharCode(smcKey: "ui8 ")
+    static let smcUI16  = FourCharCode(smcKey: "ui16")
+    static let smcUI32  = FourCharCode(smcKey: "ui32")
+    static let smcFPE2  = FourCharCode(smcKey: "fpe2")
+    static let smcSP78  = FourCharCode(smcKey: "sp78")
+
     init(smcKey: String) {
         self = smcKey.utf8.reduce(0) { $0 << 8 | UInt32($1) }
     }
@@ -80,6 +100,11 @@ private extension FourCharCode {
         let chars = [self >> 24, self >> 16, self >> 8, self].map { UInt8($0 & 0xff) }
         return String(decoding: chars, as: UTF8.self)
     }
+
+    /// True when the first two ASCII bytes of the 4-byte key match `first` and `second`.
+    func hasPrefix(_ first: UInt8, _ second: UInt8) -> Bool {
+        UInt8((self >> 24) & 0xff) == first && UInt8((self >> 16) & 0xff) == second
+    }
 }
 
 // MARK: - SMC
@@ -87,6 +112,7 @@ private extension FourCharCode {
 final class SMC {
     private var conn: io_connect_t = 0
     private let lock = NSLock()
+    private var keyInfoCache: [FourCharCode: SMCKeyInfo] = [:]
     private var lowerCaseModeKey: Bool?
 
     var isOpen: Bool { conn != 0 }
@@ -110,31 +136,25 @@ final class SMC {
 
     // MARK: Low level
 
+    /// Returns cached (or freshly queried) metadata for a 4-byte SMC key.
+    func keyInfo(_ code: FourCharCode) -> SMCKeyInfo? {
+        guard isOpen else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return keyInfoLocked(code)
+    }
+
     func read(_ key: String) -> SMCValue? {
         guard key.utf8.count == 4, isOpen else { return nil }
+        let code = FourCharCode(smcKey: key)
         lock.lock()
         defer { lock.unlock() }
 
-        var input = SMCKeyData_t()
-        var output = SMCKeyData_t()
-        input.key = FourCharCode(smcKey: key)
-        input.data8 = SMCSelector.readKeyInfo.rawValue
-        guard call(&input, &output) == kIOReturnSuccess, output.result == 0 else { return nil }
+        guard let info = keyInfoLocked(code),
+              let output = readBytesLocked(code, size: info.dataSize) else { return nil }
 
-        var value = SMCValue(key: key)
-        value.dataSize = output.keyInfo.dataSize
-        value.dataType = output.keyInfo.dataType.smcString
-        guard value.dataSize > 0, value.dataSize <= 32 else { return nil }
-
-        input.keyInfo.dataSize = output.keyInfo.dataSize
-        input.data8 = SMCSelector.readBytes.rawValue
-        output = SMCKeyData_t()
-        guard call(&input, &output) == kIOReturnSuccess, output.result == 0 else { return nil }
-
-        withUnsafeBytes(of: output.bytes) { raw in
-            value.bytes = Array(raw.prefix(32))
-        }
-        return value
+        let bytes = withUnsafeBytes(of: output.bytes) { Array($0.prefix(32)) }
+        return SMCValue(key: key, dataSize: info.dataSize, dataType: info.dataType.smcString, bytes: bytes)
     }
 
     @discardableResult
@@ -155,6 +175,30 @@ final class SMC {
         return call(&input, &output) == kIOReturnSuccess && output.result == 0
     }
 
+    private func keyInfoLocked(_ code: FourCharCode) -> SMCKeyInfo? {
+        if let cached = keyInfoCache[code] { return cached }
+        var input = SMCKeyData_t()
+        var output = SMCKeyData_t()
+        input.key = code
+        input.data8 = SMCSelector.readKeyInfo.rawValue
+        guard call(&input, &output) == kIOReturnSuccess, output.result == 0 else { return nil }
+        let size = output.keyInfo.dataSize
+        guard size > 0, size <= 32 else { return nil }
+        let info = SMCKeyInfo(dataSize: size, dataType: output.keyInfo.dataType)
+        keyInfoCache[code] = info
+        return info
+    }
+
+    private func readBytesLocked(_ code: FourCharCode, size: IOByteCount32) -> SMCKeyData_t? {
+        var input = SMCKeyData_t()
+        var output = SMCKeyData_t()
+        input.key = code
+        input.keyInfo.dataSize = size
+        input.data8 = SMCSelector.readBytes.rawValue
+        guard call(&input, &output) == kIOReturnSuccess, output.result == 0 else { return nil }
+        return output
+    }
+
     private func call(_ input: inout SMCKeyData_t, _ output: inout SMCKeyData_t) -> kern_return_t {
         let inputSize = MemoryLayout<SMCKeyData_t>.stride
         var outputSize = MemoryLayout<SMCKeyData_t>.stride
@@ -165,30 +209,63 @@ final class SMC {
     // MARK: Decoding
 
     func double(_ key: String) -> Double? {
-        guard let v = read(key) else { return nil }
-        let b = v.bytes
-        switch v.dataType {
-        case "flt ":
-            return Double(b.withUnsafeBytes { $0.load(as: Float.self) })
-        case "ui8 ":
-            return Double(b[0])
-        case "ui16":
-            return Double(UInt16(b[0]) << 8 | UInt16(b[1]))
-        case "ui32":
-            return Double(UInt32(b[0]) << 24 | UInt32(b[1]) << 16 | UInt32(b[2]) << 8 | UInt32(b[3]))
-        case "fpe2":
-            return Double((Int(b[0]) << 6) + (Int(b[1]) >> 2))
-        case "sp78":
-            return Double(Int16(bitPattern: UInt16(b[0]) << 8 | UInt16(b[1]))) / 256
-        default:
-            return nil
+        guard key.utf8.count == 4 else { return nil }
+        return double(FourCharCode(smcKey: key))
+    }
+
+    func double(_ code: FourCharCode) -> Double? {
+        guard isOpen else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return doubleLocked(code)
+    }
+
+    /// Reads a batch of float keys under a single lock acquisition and returns the maximum
+    /// value within `range` with zero heap allocations.
+    func maxDouble(_ codes: [FourCharCode], in range: ClosedRange<Double>) -> Double? {
+        guard isOpen, !codes.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        var best: Double?
+        for code in codes {
+            guard let v = doubleLocked(code), range.contains(v) else { continue }
+            if let current = best {
+                if v > current { best = v }
+            } else {
+                best = v
+            }
+        }
+        return best
+    }
+
+    private func doubleLocked(_ code: FourCharCode) -> Double? {
+        guard let info = keyInfoLocked(code),
+              let output = readBytesLocked(code, size: info.dataSize) else { return nil }
+        return withUnsafeBytes(of: output.bytes) { raw -> Double? in
+            switch info.dataType {
+            case .smcFloat where info.dataSize >= 4:
+                return Double(raw.loadUnaligned(as: Float.self))
+            case .smcUI8 where info.dataSize >= 1:
+                return Double(raw[0])
+            case .smcUI16 where info.dataSize >= 2:
+                return Double(UInt16(raw[0]) << 8 | UInt16(raw[1]))
+            case .smcUI32 where info.dataSize >= 4:
+                return Double(UInt32(raw[0]) << 24 | UInt32(raw[1]) << 16 | UInt32(raw[2]) << 8 | UInt32(raw[3]))
+            case .smcFPE2 where info.dataSize >= 2:
+                return Double((Int(raw[0]) << 6) + (Int(raw[1]) >> 2))
+            case .smcSP78 where info.dataSize >= 2:
+                return Double(Int16(bitPattern: UInt16(raw[0]) << 8 | UInt16(raw[1]))) / 256
+            default:
+                return nil
+            }
         }
     }
 
-    /// Enumerates every key the SMC exposes. Slow-ish (~thousands of calls); call once.
-    func allKeys() -> [String] {
+    /// Enumerates every 4-byte key code the SMC exposes. Slow-ish (~thousands of calls); call once.
+    func allKeyCodes() -> [FourCharCode] {
         guard let count = double("#KEY") else { return [] }
-        var keys: [String] = []
+        var keys: [FourCharCode] = []
+        keys.reserveCapacity(Int(count))
         lock.lock()
         defer { lock.unlock() }
         for i in 0..<Int(count) {
@@ -197,10 +274,15 @@ final class SMC {
             input.data8 = SMCSelector.readIndex.rawValue
             input.data32 = UInt32(i)
             if call(&input, &output) == kIOReturnSuccess, output.result == 0 {
-                keys.append(output.key.smcString)
+                keys.append(output.key)
             }
         }
         return keys
+    }
+
+    /// Enumerates every key the SMC exposes as strings.
+    func allKeys() -> [String] {
+        allKeyCodes().map(\.smcString)
     }
 
     // MARK: Fans (read)

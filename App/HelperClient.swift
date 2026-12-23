@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 import ServiceManagement
 
 final class HelperClient {
@@ -14,8 +15,7 @@ final class HelperClient {
 
     private var connection: NSXPCConnection?
     private let lock = NSLock()
-
-    private var service: SMAppService { SMAppService.daemon(plistName: FanGuardIDs.helperPlist) }
+    private let service = SMAppService.daemon(plistName: FanGuardIDs.helperPlist)
 
     var status: SMAppService.Status { service.status }
 
@@ -66,15 +66,20 @@ final class HelperClient {
     func restoreAutomaticSync(timeout: TimeInterval = 3) -> Bool {
         guard let conn = currentConnection() else { return false }
         let done = DispatchSemaphore(value: 0)
-        var result = false
+        let result = OSAllocatedUnfairLock(initialState: false)
         let proxy = conn.remoteObjectProxyWithErrorHandler { _ in done.signal() } as? FanHelperProtocol
         guard let proxy else { return false }
         proxy.restoreAutomatic { ok, _ in
-            result = ok
+            result.withLock { $0 = ok }
             done.signal()
         }
         _ = done.wait(timeout: .now() + timeout)
-        return result
+        return result.withLock { $0 }
+    }
+
+    /// Closes the active XPC connection so the helper daemon can exit when idle.
+    func disconnect() {
+        dropConnection()
     }
 
     // MARK: Connection
@@ -102,17 +107,18 @@ final class HelperClient {
         if let requirement = CodeSigning.requirement(forIdentifier: FanGuardIDs.helper) {
             conn.setCodeSigningRequirement(requirement) // only talk to our own helper
         }
-        conn.invalidationHandler = { [weak self] in self?.clear(conn) }
+        let id = ObjectIdentifier(conn)
+        conn.invalidationHandler = { [weak self] in self?.clear(id) }
         conn.interruptionHandler = { fgLog("FanGuard: helper connection interrupted") }
         conn.resume()
         connection = conn
         return conn
     }
 
-    private func clear(_ conn: NSXPCConnection) {
+    private func clear(_ id: ObjectIdentifier) {
         lock.lock()
         defer { lock.unlock() }
-        if connection === conn { connection = nil }
+        if let connection, ObjectIdentifier(connection) == id { self.connection = nil }
     }
 
     private func dropConnection() {

@@ -37,8 +37,6 @@ struct MenuView: View {
         }
         .padding(14)
         .frame(width: 330)
-        .onAppear { controller.menuDidOpen() }
-        .onDisappear { controller.menuDidClose() }
     }
 
     // MARK: Sections
@@ -164,11 +162,11 @@ private struct MenuStatusLine: View {
     let controller: FanController
 
     var body: some View {
-        let m = controller.menuReadings
-        if let countdown = m.countdown {
+        let s = controller.menuStatus
+        if let countdown = s.countdown {
             Text(countdown).font(.caption).foregroundStyle(.secondary)
-        } else if !m.triggers.isEmpty {
-            Text(m.triggers.joined(separator: " · "))
+        } else if !s.triggers.isEmpty {
+            Text(s.triggers.joined(separator: " · "))
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

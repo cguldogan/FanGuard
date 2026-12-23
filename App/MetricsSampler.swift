@@ -29,11 +29,14 @@ struct Metrics {
 final class MetricsSampler {
     private let smc = SMC()
     private var previousTicks: (busy: UInt64, total: UInt64)?
-    private let cpuTempKeys: [String]
-    private let gpuTempKeys: [String]
+    private let cpuTempKeys: [FourCharCode]
+    private let gpuTempKeys: [FourCharCode]
+    private let fanActualKeys: [FourCharCode]
     private let fanMax: [Double]
+    private var acceleratorServices: [io_service_t] = []
 
     private static let plausibleTemp = 10.0...125.0
+    private static let perfStatsKey = "PerformanceStatistics" as CFString
 
     init() {
         // Discover temperature sensors dynamically: key names differ per chip generation,
@@ -41,36 +44,48 @@ final class MetricsSampler {
         //   Tp* = CPU performance cores, Te* = CPU efficiency cores, Tg* = GPU.
         // Don't filter on the current value here: sensors on idle clusters read out of range
         // until the cluster wakes, so that would drop them for the life of the process.
-        // `hottest` discards implausible values on every read.
-        let keys = smc.allKeys()
-        let smc = self.smc
-        func live(_ prefixes: [String]) -> [String] {
-            keys.filter { key in
-                prefixes.contains(where: key.hasPrefix) && smc.read(key)?.dataType == "flt "
+        // `maxDouble` discards implausible values on every read.
+        let keys = smc.allKeyCodes()
+        var cpu: [FourCharCode] = []
+        var gpu: [FourCharCode] = []
+        let tByte = UInt8(ascii: "T")
+        let pByte = UInt8(ascii: "p")
+        let eByte = UInt8(ascii: "e")
+        let gByte = UInt8(ascii: "g")
+
+        for code in keys {
+            if code.hasPrefix(tByte, pByte) || code.hasPrefix(tByte, eByte) {
+                if smc.keyInfo(code)?.dataType == .smcFloat { cpu.append(code) }
+            } else if code.hasPrefix(tByte, gByte) {
+                if smc.keyInfo(code)?.dataType == .smcFloat { gpu.append(code) }
             }
         }
-        cpuTempKeys = live(["Tp", "Te"])
-        gpuTempKeys = live(["Tg"])
-        fanMax = (0..<smc.fanCount).map { smc.fanMax($0) }
+        cpuTempKeys = cpu
+        gpuTempKeys = gpu
+
+        let smc = self.smc
+        let fanCount = smc.fanCount
+        fanMax = (0..<fanCount).map { smc.fanMax($0) }
+        fanActualKeys = (0..<fanCount).map { FourCharCode(smcKey: "F\($0)Ac") }
+        refreshAcceleratorServices()
         fgLog("FanGuard: \(cpuTempKeys.count) CPU and \(gpuTempKeys.count) GPU temperature sensors, \(fanMax.count) fans")
     }
 
-    func sample() -> Metrics {
-        Metrics(
-            cpuUsage: cpuUsage(),
-            gpuUsage: gpuUsage(),
-            cpuTemp: hottest(cpuTempKeys),
-            gpuTemp: hottest(gpuTempKeys),
-            fans: fanMax.indices.map { FanReading(id: $0, rpm: smc.fanActual($0), maxRPM: fanMax[$0]) }
-        )
+    deinit {
+        releaseAcceleratorServices()
     }
 
-    // MARK: - Temperature
-
-    private func hottest(_ keys: [String]) -> Double? {
-        keys.compactMap { smc.double($0) }
-            .filter(Self.plausibleTemp.contains)
-            .max()
+    func sample(includeFans: Bool = true) -> Metrics {
+        let fans: [FanReading] = includeFans
+            ? fanMax.indices.map { FanReading(id: $0, rpm: smc.double(fanActualKeys[$0]) ?? 0, maxRPM: fanMax[$0]) }
+            : []
+        return Metrics(
+            cpuUsage: cpuUsage(),
+            gpuUsage: gpuUsage(),
+            cpuTemp: smc.maxDouble(cpuTempKeys, in: Self.plausibleTemp),
+            gpuTemp: smc.maxDouble(gpuTempKeys, in: Self.plausibleTemp),
+            fans: fans
+        )
     }
 
     // MARK: - CPU
@@ -99,20 +114,39 @@ final class MetricsSampler {
 
     // MARK: - GPU
 
-    private func gpuUsage() -> Double? {
+    private func refreshAcceleratorServices() {
+        releaseAcceleratorServices()
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) == kIOReturnSuccess else {
-            return nil
+            return
         }
         defer { IOObjectRelease(iterator) }
-
-        var best: Double?
         while case let service = IOIteratorNext(iterator), service != 0 {
-            defer { IOObjectRelease(service) }
-            var props: Unmanaged<CFMutableDictionary>?
-            guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == kIOReturnSuccess,
-                  let dict = props?.takeRetainedValue() as? [String: Any],
-                  let stats = dict["PerformanceStatistics"] as? [String: Any] else { continue }
+            acceleratorServices.append(service)
+        }
+    }
+
+    private func releaseAcceleratorServices() {
+        for service in acceleratorServices {
+            IOObjectRelease(service)
+        }
+        acceleratorServices.removeAll(keepingCapacity: false)
+    }
+
+    private func gpuUsage() -> Double? {
+        if acceleratorServices.isEmpty { refreshAcceleratorServices() }
+        if let v = readGPUUsage(from: acceleratorServices) { return v }
+        // Re-discover once in case an accelerator service was replaced.
+        refreshAcceleratorServices()
+        return readGPUUsage(from: acceleratorServices)
+    }
+
+    private func readGPUUsage(from services: [io_service_t]) -> Double? {
+        var best: Double?
+        for service in services {
+            // Query only PerformanceStatistics instead of unserializing the entire property tree.
+            guard let prop = IORegistryEntryCreateCFProperty(service, Self.perfStatsKey, kCFAllocatorDefault, 0),
+                  let stats = prop.takeRetainedValue() as? [String: Any] else { continue }
             let value = (stats["Device Utilization %"] ?? stats["GPU Activity(%)"]) as? NSNumber
             if let v = value?.doubleValue {
                 best = max(best ?? 0, v)
