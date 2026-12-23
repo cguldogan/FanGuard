@@ -24,6 +24,38 @@ enum FanState: Equatable {
     case releasing
 }
 
+/// The readings part of the menu, reduced to what is displayed so that a sample which
+/// would look the same compares equal and does not redraw anything.
+struct MenuReadings: Equatable {
+    struct Fan: Equatable, Identifiable {
+        let id: Int
+        let rpm: Int
+        let maxRPM: Int
+    }
+
+    var cpuUsage: Int?
+    var gpuUsage: Int?
+    var cpuTemp: Int?
+    var gpuTemp: Int?
+    var fans: [Fan] = []
+    var triggers: [String] = []
+    var countdown: String?
+}
+
+extension MenuReadings {
+    init(metrics m: Metrics, triggers: [String], countdown: String?) {
+        self.init(
+            cpuUsage: m.cpuUsage.map { Int($0) },
+            gpuUsage: m.gpuUsage.map { Int($0) },
+            cpuTemp: m.cpuTemp.map { Int($0.rounded()) },
+            gpuTemp: m.gpuTemp.map { Int($0.rounded()) },
+            fans: m.fans.map { Fan(id: $0.id, rpm: Int($0.rpm), maxRPM: Int($0.maxRPM)) },
+            triggers: triggers,
+            countdown: countdown
+        )
+    }
+}
+
 @MainActor
 @Observable
 final class FanController {
@@ -56,10 +88,19 @@ final class FanController {
 
     // MARK: Live state
 
-    private(set) var metrics = Metrics()
+    // Views must not observe anything that changes on every tick: SwiftUI keeps a
+    // MenuBarExtra window's content alive after it closes, and leaks an observation
+    // registration each time that content is invalidated. So the raw samples are not
+    // observable, and the copies the menu shows are only updated while it is open.
+    @ObservationIgnored private var metrics = Metrics()
+    @ObservationIgnored private var decision = FanPolicy.Decision(wantMax: false, triggers: [], countdown: nil)
+    @ObservationIgnored private var menuOpen = false
+
+    /// Hottest sensor in whole degrees, for the menu bar label.
+    private(set) var labelTemp: Int?
+    /// What the open menu shows. Stale while it is closed.
+    private(set) var menuReadings = MenuReadings()
     private(set) var fanState: FanState = .automatic
-    private(set) var triggers: [String] = []
-    private(set) var countdown: String?
     private(set) var lastError: String?
     private(set) var helperStatus: SMAppService.Status = .notRegistered
     /// Whether the helper answered our most recent XPC call. The SMAppService status query
@@ -71,15 +112,21 @@ final class FanController {
 
     var fansMaxed: Bool { fanState == .max || fanState == .releasing }
 
-    var launchAtLogin: Bool {
-        get { SMAppService.mainApp.status == .enabled }
-        set {
-            do {
-                if newValue { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-            } catch {
-                lastError = "Launch at login: \(error.localizedDescription)"
-            }
+    /// Cached, because asking SMAppService is a round trip to another process.
+    private(set) var launchAtLogin = false
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            lastError = "Launch at login: \(error.localizedDescription)"
         }
+        refreshLaunchAtLogin()
+    }
+
+    private func refreshLaunchAtLogin() {
+        let enabled = SMAppService.mainApp.status == .enabled
+        if enabled != launchAtLogin { launchAtLogin = enabled }
     }
 
     // MARK: Internals
@@ -93,6 +140,7 @@ final class FanController {
     private var suspended = false   // system asleep
     private(set) var helperBusy = false   // install/uninstall in progress: no fan control
     private var lastHelperProbe = Date.distantPast
+    @ObservationIgnored private var lastStatusRefresh = Date.distantPast
     #if DEBUG
     /// Test hook: pretend the SMAppService status query fails, as seen in the field.
     var debugFailStatusQuery = false
@@ -139,12 +187,36 @@ final class FanController {
         tick()
     }
 
+    // MARK: Menu
+
+    func menuDidOpen() {
+        menuOpen = true
+        refreshHelperStatus()
+        refreshLaunchAtLogin()
+        if !CodeSigning.hasTeam { probeHelperIfNeeded(force: true) }
+        publish()
+    }
+
+    func menuDidClose() { menuOpen = false }
+
+    /// Copy the latest sample into the observable state, touching it only when it changed.
+    private func publish() {
+        let temp = metrics.maxTemp.map { Int($0) }
+        if temp != labelTemp { labelTemp = temp }
+        guard menuOpen else { return }
+        let readings = MenuReadings(metrics: metrics, triggers: decision.triggers,
+                                    countdown: mode == .thresholds ? decision.countdown : nil)
+        if readings != menuReadings { menuReadings = readings }
+    }
+
     // MARK: Tick
 
     private func tick() {
         metrics = sampler.sample()
         if helperStatus != .enabled {
-            refreshHelperStatus()
+            // The status query is a round trip to another process, and an unsigned build
+            // never reports .enabled, so don't repeat it every tick while nobody is looking.
+            if menuOpen || Date().timeIntervalSince(lastStatusRefresh) >= 30 { refreshHelperStatus() }
             probeHelperIfNeeded()
         }
         evaluate()
@@ -165,21 +237,18 @@ final class FanController {
 
     private func evaluate() {
         let now = Date()
-        let decision = policy.evaluate(cpu: metrics.cpuUsage, gpu: metrics.gpuUsage, temp: metrics.maxTemp,
-                                       settings: policySettings, fansMaxed: fansMaxed, now: now)
-        triggers = decision.triggers
+        decision = policy.evaluate(cpu: metrics.cpuUsage, gpu: metrics.gpuUsage, temp: metrics.maxTemp,
+                                   settings: policySettings, fansMaxed: fansMaxed, now: now)
+        defer { publish() }
 
         let wantMax: Bool
         switch mode {
         case .off:
             wantMax = false
-            countdown = nil
         case .alwaysMax:
             wantMax = true
-            countdown = nil
         case .thresholds:
             wantMax = decision.wantMax
-            countdown = decision.countdown
         }
 
         guard !suspended, !helperBusy else { return }
@@ -204,10 +273,10 @@ final class FanController {
         let reason: String
         if mode == .alwaysMax {
             reason = "mode Always max"
-        } else if triggers.isEmpty {
+        } else if decision.triggers.isEmpty {
             reason = "re-engaging after helper lost state"
         } else {
-            reason = "\(triggers.joined(separator: ", ")) for \(Int(policy.overDuration(now: Date())))s"
+            reason = "\(decision.triggers.joined(separator: ", ")) for \(Int(policy.overDuration(now: Date())))s"
         }
         fgLog("FanGuard: engaging max: \(reason) [\(metricsSummary)]")
         fanState = .engaging
@@ -265,6 +334,7 @@ final class FanController {
     // MARK: Helper management
 
     func refreshHelperStatus() {
+        lastStatusRefresh = Date()
         var status = helper.status
         #if DEBUG
         if debugFailStatusQuery { status = .notFound }

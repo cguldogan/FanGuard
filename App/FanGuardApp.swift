@@ -72,8 +72,8 @@ struct MenuBarLabel: View {
     var body: some View {
         HStack(spacing: 3) {
             Image(systemName: controller.fansMaxed ? "fan.fill" : "fan")
-            if let t = controller.metrics.maxTemp {
-                Text("\(Int(t))°")
+            if let t = controller.labelTemp {
+                Text("\(t)°")
             }
         }
     }

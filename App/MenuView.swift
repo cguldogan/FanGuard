@@ -11,9 +11,9 @@ struct MenuView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            header
+            MenuHeader(controller: controller)
             Divider()
-            readings
+            MenuReadingsView(controller: controller)
             Divider()
             Picker("Mode", selection: $controller.mode) {
                 ForEach(ControlMode.allCases) { Text($0.rawValue).tag($0) }
@@ -37,60 +37,11 @@ struct MenuView: View {
         }
         .padding(14)
         .frame(width: 330)
-        .onAppear {
-            controller.refreshHelperStatus()
-            if !CodeSigning.hasTeam { controller.probeHelperIfNeeded(force: true) }
-        }
+        .onAppear { controller.menuDidOpen() }
+        .onDisappear { controller.menuDidClose() }
     }
 
     // MARK: Sections
-
-    private var header: some View {
-        HStack(alignment: .top) {
-            Image(systemName: controller.fansMaxed ? "fan.fill" : "fan")
-                .font(.title2)
-                .foregroundStyle(controller.fansMaxed ? .orange : .secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(stateTitle).font(.headline)
-                if let countdown = controller.countdown {
-                    Text(countdown).font(.caption).foregroundStyle(.secondary)
-                } else if !controller.triggers.isEmpty {
-                    Text(controller.triggers.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Spacer()
-        }
-    }
-
-    private var stateTitle: String {
-        switch controller.fanState {
-        case .automatic: return "Fans: automatic"
-        case .engaging: return "Fans: spinning up…"
-        case .max: return "Fans: MAX"
-        case .releasing: return "Fans: releasing…"
-        }
-    }
-
-    private var readings: some View {
-        let m = controller.metrics
-        return Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 4) {
-            GridRow {
-                reading("CPU", percent(m.cpuUsage))
-                reading("GPU", percent(m.gpuUsage))
-            }
-            GridRow {
-                reading("CPU temp", degrees(m.cpuTemp))
-                reading("GPU temp", degrees(m.gpuTemp))
-            }
-            ForEach(m.fans) { fan in
-                GridRow {
-                    reading("Fan \(fan.id + 1)", "\(Int(fan.rpm)) / \(Int(fan.maxRPM)) rpm")
-                        .gridCellColumns(2)
-                }
-            }
-        }
-    }
 
     private var thresholds: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -169,7 +120,7 @@ struct MenuView: View {
         HStack {
             Toggle("Launch at login", isOn: Binding(
                 get: { controller.launchAtLogin },
-                set: { controller.launchAtLogin = $0 }
+                set: { controller.setLaunchAtLogin($0) }
             ))
             .toggleStyle(.checkbox)
             Spacer()
@@ -178,7 +129,73 @@ struct MenuView: View {
         .font(.callout)
     }
 
-    // MARK: Formatting
+}
+
+// The parts that change while the menu is open are separate views, each observing as little as
+// possible, so a new sample does not invalidate the settings controls.
+
+private struct MenuHeader: View {
+    let controller: FanController
+
+    var body: some View {
+        HStack(alignment: .top) {
+            Image(systemName: controller.fansMaxed ? "fan.fill" : "fan")
+                .font(.title2)
+                .foregroundStyle(controller.fansMaxed ? .orange : .secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(stateTitle).font(.headline)
+                MenuStatusLine(controller: controller)
+            }
+            Spacer()
+        }
+    }
+
+    private var stateTitle: String {
+        switch controller.fanState {
+        case .automatic: return "Fans: automatic"
+        case .engaging: return "Fans: spinning up…"
+        case .max: return "Fans: MAX"
+        case .releasing: return "Fans: releasing…"
+        }
+    }
+}
+
+private struct MenuStatusLine: View {
+    let controller: FanController
+
+    var body: some View {
+        let m = controller.menuReadings
+        if let countdown = m.countdown {
+            Text(countdown).font(.caption).foregroundStyle(.secondary)
+        } else if !m.triggers.isEmpty {
+            Text(m.triggers.joined(separator: " · "))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct MenuReadingsView: View {
+    let controller: FanController
+
+    var body: some View {
+        let m = controller.menuReadings
+        return Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 4) {
+            GridRow {
+                reading("CPU", percent(m.cpuUsage))
+                reading("GPU", percent(m.gpuUsage))
+            }
+            GridRow {
+                reading("CPU temp", degrees(m.cpuTemp))
+                reading("GPU temp", degrees(m.gpuTemp))
+            }
+            ForEach(m.fans) { fan in
+                GridRow {
+                    reading("Fan \(fan.id + 1)", "\(fan.rpm) / \(fan.maxRPM) rpm")
+                        .gridCellColumns(2)
+                }
+            }
+        }
+    }
 
     private func reading(_ label: String, _ value: String) -> some View {
         HStack(spacing: 4) {
@@ -188,8 +205,8 @@ struct MenuView: View {
         .font(.callout)
     }
 
-    private func percent(_ v: Double?) -> String { v.map { "\(Int($0))%" } ?? "–" }
-    private func degrees(_ v: Double?) -> String { v.map { String(format: "%.0f°C", $0) } ?? "–" }
+    private func percent(_ v: Int?) -> String { v.map { "\($0)%" } ?? "–" }
+    private func degrees(_ v: Int?) -> String { v.map { "\($0)°C" } ?? "–" }
 }
 
 struct ThresholdRow: View {
